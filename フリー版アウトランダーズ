@@ -1,0 +1,419 @@
+local GAME = "com.tencent.mhadv"
+local BUILD_ID = "150831e27e99c9b111a1173a26c12785898be4d3"
+local boundPid
+
+local function checkTarget()
+  local info = gg.getTargetInfo()
+  if type(info) ~= "table" or info.packageName ~= GAME or info.x64 == false or not info.pid then
+    error("GGでアウトランダーズの64bitプロセスを選択してください", 0)
+  end
+  if boundPid and info.pid ~= boundPid then
+    error("ゲームのプロセスが変わりました。スクリプトを実行し直してください", 0)
+  end
+  boundPid = info.pid
+end
+
+local function fail(reason)
+  error(reason, 0)
+end
+
+local function readValues(items)
+  local values = gg.getValues(items)
+  if type(values) ~= "table" or #values ~= #items then
+    fail("GGのメモリ読取に失敗しました: " .. tostring(values))
+  end
+  return values
+end
+
+local function readNumber(addr, kind)
+  local value = readValues({{address = addr, flags = kind}})[1].value
+  local n = tonumber(value)
+  if not n then fail(string.format("数値を読めません: 0x%X", addr)) end
+  return n
+end
+
+local function u32(addr)
+  local n = readNumber(addr, gg.TYPE_DWORD)
+  return n < 0 and n + 4294967296 or n
+end
+
+local function u64(addr)
+  return readNumber(addr, gg.TYPE_QWORD)
+end
+
+local function pointer(addr)
+  local v = u64(addr)
+  if v < 0x10000 or v >= 0x1000000000000 or v % 1 ~= 0 then
+    fail(string.format("不正なポインタ: 0x%X", addr))
+  end
+  return v
+end
+
+local function readHex(addr, length)
+  local pieces = {}
+  for pos = 0, length - 1, 256 do
+    local count = math.min(256, length - pos)
+    local requests = {}
+    for k = 1, count do
+      requests[k] = {address = addr + pos + k - 1, flags = gg.TYPE_BYTE}
+    end
+    local got = readValues(requests)
+    for k = 1, count do
+      local b = tonumber(got[k].value)
+      if not b then fail("バイト値を読めません") end
+      pieces[#pieces + 1] = string.format("%02x", b % 256)
+    end
+  end
+  return table.concat(pieces)
+end
+
+local function checkedWrite(items)
+  local ok = gg.setValues(items)
+  if ok == false or type(ok) == "string" then
+    fail("GGのメモリ書込に失敗しました: " .. tostring(ok))
+  end
+end
+
+local function writeHex(addr, hex)
+  if #hex % 2 ~= 0 then fail("内部エラー: 16進数の長さが不正") end
+  local bytes = #hex / 2
+  for pos = 0, bytes - 1, 256 do
+    local count = math.min(256, bytes - pos)
+    local items = {}
+    for k = 1, count do
+      local offset = pos + k - 1
+      local b = tonumber(hex:sub(offset * 2 + 1, offset * 2 + 2), 16)
+      items[k] = {address = addr + offset, flags = gg.TYPE_BYTE,
+                  value = (b >= 128 and b - 256 or b)}
+    end
+    checkedWrite(items)
+  end
+  if readHex(addr, bytes) ~= hex:lower() then
+    fail(string.format("書込後の読戻しに失敗: 0x%X", addr))
+  end
+end
+
+local function writeNumber(addr, kind, value)
+  if kind == gg.TYPE_DWORD and value >= 2147483648 then
+    value = value - 4294967296
+  end
+  checkedWrite({{address = addr, flags = kind, value = tostring(value)}})
+end
+
+local function hasMask(n, mask)
+  while mask > 0 do
+    if mask % 2 == 1 and n % 2 == 1 then return true end
+    mask = math.floor(mask / 2)
+    n = math.floor(n / 2)
+  end
+  return false
+end
+
+local function findBase()
+  local regions = gg.getRangesList("libUnreal.so")
+  if type(regions) ~= "table" or #regions == 0 then
+    regions = gg.getRangesList("*libUnreal.so*")
+  end
+  if type(regions) ~= "table" or #regions == 0 then
+    fail("libUnreal.soが見つかりません。フィールドを開いてください")
+  end
+  for _, region in ipairs(regions) do
+    local addr = region.start
+    local good, header = pcall(readHex, addr, 4)
+    if good and header == "7f454c46" then
+      local identified, build = pcall(readHex, addr + 0x318, 20)
+      if identified and build == BUILD_ID then return addr end
+    end
+  end
+  fail("libUnreal.soのBuildIDが一致しません。対象ゲーム版を確認してください")
+end
+
+local motion = {factor = {attack = 1, reload = 1}, installed = false, lastError = nil}
+local motionEngine = (function()
+  local SITE, ORIGINAL, CAVE = 0xC2CBD74, 0xB940CA69, 0x89C0A00
+  local DESC, CAVE_SIZE = 0x580, 0x600
+  local MAGIC = '50584f4a5f4354585f524154455f3033' -- PXOJ_CTX_RATE_03
+  local TASK_CLASSES = {0x14585058,0x14570A48,0x145709E8,0x14570A78,0x14570A90,0x14570AD0}
+  local CODE = 'ff830cd1e00700a9e20f01a9e41702a9e61f03a9e82704a9ea2f05a9ec3706a9ee3f07a9f04708a9f24f09a9f4570aa9f65f0ba9f8670ca9fa6f0da9fc770ea9fe7b00f909423bd5e97f00f909443bd5e98300f929443bd5e98700f9e08708ade28f09ade4970aade69f0bade8a70cadeaaf0dadecb70eadeebf0fadf0c710adf2cf11adf4d712adf6df13adf8e714adfaef15adfcf716adfeff17ad3cfbff109ccb42f91c0e00b4892740b9c90d0034895740b929050011895700b9f40313aa953e40f9150d00b4964240f9d60c00b4e00316aa01008052903f40f900023fd6200c00b4c95240f9e90b00b43f0100ebc00000540aec41f94a0000b50af043f93f010aeb010b0054893340b929050011893300b917008052b62640f9b85240b9b60100b41f0302716801005458010034e00316aa750000941f00176b1780971aff0a0071c0030054d622009118070051f7ffff17806240f981ca40b9200100b43f001071e800005442008052770000941f00176b1780971aff0a007100020054a0320291610000941f00176b1780971a77010035a0b201915c0000941f040071c00000549a000094a0000034895b40b929050011895b00b937008052974b00b95704003489c300912a5977b84a0500112a5937b889930091215977bc805e40bd804f00bd805300bdff06007161000054805f00bd806300bd02102e1e2020221e200300540820201e8d020054660200540008211e0950a8522201271e0020221ec8010054805e00bd805300bdff06007141000054806300bd894340b929050011894300b908000014893f40b929050011893f00b904000014894740b929050011894700b9e08748ade28f49ade4974aade69f4bade8a74cadeaaf4dadecb74eadeebf4fadf0c750adf2cf51adf4d752adf6df53adf8e754adfaef55adfcf756adfeff57ade98340f909441bd5e98740f929441bd5e97f40f909421bd5fe7b40f9e00740a9e20f41a9e41742a9e61f43a9e82744a9ea2f45a9ec3746a9ee3f47a9f04748a9f24f49a9f4574aa9f65f4ba9f8674ca9fa6f4da9fc774ea9ff830c9169ca40b91d2ce414030040b9843b40f9657c1053633c001284200191845865f8040100b48044238b03004079617c06536200001242040011000800910300001400008052c0035fd603008052040080520500805261030034210400515f080071600000540600403902000014060040790000028b46020034df04017183000054df68017148000054c6800011df84017163000054dfe80171a9000054dfc0007103010054dfe40071c80000546314030b6300060b84040011e7ffff170100805269070010a8018052261d40297f00066b8000477ac1000054260940b9df00056bc580851abf080071e00000542931009108050071a1feff540300805204008052a1faff35e003052ac0035fd6aa4e40f9aba240b98a0400b47f010471480400542b0400344c8540f86b050051acffffb48c0940f96cffffb48d030291ce008052af8540f86f0200b4ef0140f92f0200b49f010feb40020054f03940b91f82017188010054913940b93f820171280100541f02116be8000054911940f9b10000b4315a70f8efc100913f020feb80000054ce05007161fdff54e2ffff1720008052c0035fd600008052c0035fd638c5b8ea06000000010000004df05b0805000000010000006bf64172080000000100000097e04c110600000002000000757af59809000000020000001c4a693f0a00000002000000da316e9b0d00000002000000c773a6b70a00000002000000bed84000040000000100000066bc390004000000010000007f8d9af5060000000100000000ac01000300000001000000bbe65d080500000001000000'
+  local GUARDS = {
+    {0xC2CBCF4, '795600f9e00314aa685e00bd'},
+    {0xC2CBD64, '774200f9560000b4c81e0035765200f9'},
+    {0xC2CBD78, '6a6240f97fea0039abcdfcd0'},
+    {0xC0F4FB8, 'ff8302d1fd7b07a9f65708a9f44f09a9fdc30191'},
+    {0xC0F4FA0, '08ec41f909f043f91f0100f12001889afd7bc1a8'},
+    {0xEB6F6F4, 'a9a902f0140040b9f30301aa2a654339a8a902f008010491ca0b003689fe4dd3293d7d920801098b893e7fd3082540f91401098be10314aa28244078c80b0037'},
+    {0xCD3123C, 'e89740bd'},
+    {0xCD313A4, 'e09740bd'},
+    {0xCD13C14, '0008211e'},
+    {0xBB787A8, '2009201e'},
+    {0xFEF8850, '014c40f902a040b9'},
+    {0x111F8148, 'a80a40f9093880b90a3940b93f010a6b2c040054081940f9087969f809c000911f0109eb81030054'},
+    {0xE78DE10, 'f3b602f0881640f9739246f9a8831ff8600240f9'},
+    {0xE7CE8BC, '53b40290881640f9733246f9a8831ff8600240f9'},
+    {0xEA52E00, '33a00290881640f9730246f9a8831ff8600240f9'},
+    {0xEA52F90, '33a00290881640f9735246f9a8831ff8600240f9'},
+    {0xEA53058, '13a002f0881640f9736246f9a8831ff8600240f9'},
+    {0xEA531E8, '13a002f0881640f9738a46f9a8831ff8600240f9'},
+  }
+  local UINT = 4294967296
+  local base, page, bound, installed
+  local function num(n) return n % UINT end
+  local function signed(n) n=num(n);return n>=2147483648 and n-UINT or n end
+  local function qword(a)
+    local v=readValues({{address=a,flags=gg.TYPE_DWORD},{address=a+4,flags=gg.TYPE_DWORD}})
+    return num(tonumber(v[1].value))+num(tonumber(v[2].value))*UINT
+  end
+  local function item(a,v,f) return {address=a,flags=f or gg.TYPE_DWORD,value=tostring(v)} end
+  local function dw(a,v) return item(a,signed(v)) end
+  local function target()
+    local t=gg.getTargetInfo()
+    if type(t)~='table' or t.packageName~=GAME or t.x64==false or not t.pid then
+      fail('GGでMHOutlandersの64bitプロセスを選択してください')
+    end
+    if bound and bound~=t.pid then fail('ゲームのプロセスが変わりました。Pxojを実行し直してください') end
+    bound=t.pid
+  end
+  local function write(q) target();checkedWrite(q) end
+  local function branch(from,to)
+    local d=to-from
+    if d%4~=0 or d < -134217728 or d>=134217728 then fail('内部エラー: 分岐範囲外') end
+    return 0x14000000+(d/4)%67108864
+  end
+  local PATCH=branch(SITE,CAVE)
+  local function wordHex(w)
+    local s={};for i=1,4 do s[i]=string.format('%02x',w%256);w=math.floor(w/256) end
+    return table.concat(s)
+  end
+  local function pointerHex(p) return wordHex(p%UINT)..wordHex(math.floor(p/UINT)) end
+  local function codeImage()
+    return CODE..string.rep('00',DESC-#CODE/2)..MAGIC..pointerHex(page)..pointerHex(base)..string.rep('00',CAVE_SIZE-DESC-32)
+  end
+  local function writeHex32(a,s)
+    local q={}
+    for i=1,#s,8 do
+      local a0,b,c,d=s:sub(i,i+7):match('(..)(..)(..)(..)')
+      q[#q+1]=dw(a+(i-1)/2,tonumber(a0,16)+tonumber(b,16)*256+tonumber(c,16)*65536+tonumber(d,16)*16777216)
+    end
+    write(q)
+    if readHex(a,#s/2)~=s then fail('書き込み後の確認に失敗しました') end
+  end
+  local function guards()
+    target()
+    if not base then base=findBase() end
+    if readHex(base+0x318,20)~=BUILD_ID then fail('libUnreal.soのBuildIDが一致しません') end
+    for _,g in ipairs(GUARDS) do
+      if readHex(base+g[1],#g[2]/2)~=g[2] then
+        fail(string.format('速度処理に旧版または別の変更が残っています (+0x%X)。ゲームを再起動してこのPxojだけを実行してください',g[1]))
+      end
+    end
+  end
+  local function adopt()
+    local w=u32(base+SITE)
+    if w~=ORIGINAL and w~=PATCH then fail('速度処理の命令が不一致です。上書きしません') end
+    local cave=readHex(base+CAVE,CAVE_SIZE)
+    if cave==string.rep('00',CAVE_SIZE) then
+      if w~=ORIGINAL then fail('速度用コードが欠落しています') end
+      page=nil;installed=false;return
+    end
+    if cave:sub(DESC*2+1,DESC*2+32)~=MAGIC then fail('速度用領域が使用中です。上書きしません') end
+    page=qword(base+CAVE+DESC+16)
+    if page<0x10000 or page>=0x1000000000000 or page%4096~=0 then fail('速度用データの参照が不正です') end
+    if cave~=codeImage() or readHex(page,16)~=MAGIC or qword(page+0x10)~=base or
+       qword(page+0x18)~=base+SITE or u32(page+0x20)~=ORIGINAL or
+       qword(page+0x70)~=base+0x140A6100 or qword(page+0x78)~=base+0xC0F4FB8 then
+      fail('速度用コードまたはデータが不一致です。ゲームを再起動してください')
+    end
+    for i,offset in ipairs(TASK_CLASSES) do
+      if qword(page+0x80+(i-1)*8)~=base+offset then fail('攻撃用クラス参照が不一致です') end
+    end
+    installed=w==PATCH
+  end
+  local function rates()
+    if not installed or u32(page+0x24)==0 then return 1,1 end
+    local a=readNumber(page+0x28,gg.TYPE_FLOAT)
+    local r=readNumber(page+0x2c,gg.TYPE_FLOAT)
+    if a~=a or r~=r or a<1 or a>15 or r<1 or r>15 then fail('保存された倍率が不正です') end
+    return a,r
+  end
+  local function sync()
+    guards();adopt()
+    local a,r=rates()
+    motion.factor.attack=a;motion.factor.reload=r;motion.installed=installed
+    return a,r
+  end
+  local function allocate()
+    if page then return end
+    local p=gg.allocatePage(gg.PROT_READ+gg.PROT_WRITE)
+    if type(p)~='number' or p<0x10000 or p>=0x1000000000000 or p%4096~=0 then
+      fail('速度用データを確保できません。変更は適用していません')
+    end
+    page=p
+    local image=MAGIC..pointerHex(base)..pointerHex(base+SITE)..wordHex(ORIGINAL)..string.rep('00',0xb0-0x24)
+    writeHex32(page,image)
+    write({item(page+0x28,1,gg.TYPE_FLOAT),item(page+0x2c,1,gg.TYPE_FLOAT)})
+    writeHex32(page+0x70,pointerHex(base+0x140A6100)..pointerHex(base+0xC0F4FB8))
+    local classes={};for i,offset in ipairs(TASK_CLASSES) do classes[i]=pointerHex(base+offset) end
+    writeHex32(page+0x80,table.concat(classes))
+    writeHex32(base+CAVE,codeImage())
+  end
+  local function apply(a,r)
+    if a~=a or r~=r or a<1 or a>15 or r<1 or r>15 then fail('倍率は1～15です') end
+    local oldA,oldR=sync()
+    if a==1 and r==1 and not installed then return end
+    local oldWord=u32(base+SITE)
+    local oldGate=page and u32(page+0x24) or 0
+    local wasFresh=not page
+    local published=false
+    local ok,err=pcall(function()
+      if a~=1 or r~=1 then allocate() end
+      write({dw(page+0x24,0)})
+      if u32(page+0x24)~=0 then fail('速度処理を無効化できません') end
+      write({item(page+0x28,a,gg.TYPE_FLOAT),item(page+0x2c,r,gg.TYPE_FLOAT)})
+      if readNumber(page+0x28,gg.TYPE_FLOAT)~=a or readNumber(page+0x2c,gg.TYPE_FLOAT)~=r then fail('倍率の読み戻しが一致しません') end
+      local want=(a==1 and r==1) and ORIGINAL or PATCH
+      if want==PATCH then published=true end
+      write({dw(base+SITE,want)})
+      if u32(base+SITE)~=want then fail('速度処理の切替を確認できません') end
+      if want==PATCH then
+        write({dw(page+0x24,1)})
+        if u32(page+0x24)~=1 then fail('速度処理の有効化を確認できません') end
+      end
+    end)
+    if not ok then
+      local restored,why=pcall(function()
+        if page then write({dw(page+0x24,0)}) end
+        local current=u32(base+SITE)
+        if current~=ORIGINAL and current~=PATCH then fail('復元対象が不一致') end
+        write({dw(base+SITE,oldWord)})
+        if page then
+          write({item(page+0x28,oldA,gg.TYPE_FLOAT),item(page+0x2c,oldR,gg.TYPE_FLOAT),dw(page+0x24,oldGate)})
+          if readNumber(page+0x28,gg.TYPE_FLOAT)~=oldA or readNumber(page+0x2c,gg.TYPE_FLOAT)~=oldR or u32(page+0x24)~=oldGate then fail('復元設定の照合に失敗') end
+        end
+        if u32(base+SITE)~=oldWord then fail('復元命令の照合に失敗') end
+        if wasFresh and not published then
+          writeHex32(base+CAVE,string.rep('00',CAVE_SIZE))
+          page=nil
+        end
+      end)
+      motion.factor.attack=oldA;motion.factor.reload=oldR;motion.installed=oldWord==PATCH
+      if not restored then fail(tostring(err)..'\n復元も確認できません。ゲームを再起動してください。\n'..tostring(why)) end
+      fail(tostring(err)..'\n変更前の設定に戻しました')
+    end
+    sync()
+  end
+  return {sync=sync,apply=apply}
+end)()
+
+local INV_OFFSET = 0x112BEEB4
+local INV_ORIGINAL = 0xFD02E261
+local INV_ON = 0xF902E27F
+local invBase
+
+local function invincibleState()
+  checkTarget()
+  invBase = invBase or findBase()
+  if readHex(invBase + 0x318, 20) ~= BUILD_ID then fail("ゲームのBuildIDが一致しません") end
+  local current = u32(invBase + INV_OFFSET)
+  if current == INV_ORIGINAL then return false end
+  if current == INV_ON then return true end
+  fail("無敵の命令が一致しません。別の書き換えを上書きしません")
+end
+
+local function setInvincible(enabled)
+  local before = invincibleState() and INV_ON or INV_ORIGINAL
+  local wanted = enabled and INV_ON or INV_ORIGINAL
+  if before == wanted then return end
+  local function put(value)
+    checkTarget()
+    writeNumber(invBase + INV_OFFSET, gg.TYPE_DWORD, value)
+    if u32(invBase + INV_OFFSET) ~= value then fail("無敵の書き込み後の照合に失敗しました") end
+  end
+  local ok, err = pcall(put, wanted)
+  if not ok then
+    local restored, why = pcall(function()
+      checkTarget()
+      local current = u32(invBase + INV_OFFSET)
+      if current == before then return end
+      if current ~= wanted then fail("復元対象が不一致です") end
+      put(before)
+    end)
+    if not restored then fail(tostring(err) .. "\n復元も確認できません。ゲームを再起動してください。\n" .. tostring(why)) end
+    fail(tostring(err) .. "\n変更前の状態に戻しました")
+  end
+end
+
+local function toggleInvincible()
+  local enable = not invincibleState()
+  setInvincible(enable)
+  gg.toast("無敵: " .. (enable and "ON" or "OFF"))
+end
+
+local function toggleMotion(category)
+  checkTarget()
+  local a, r = motionEngine.sync()
+  if category == "attack" then a = a == 1 and 2 or 1
+  else r = r == 1 and 2 or 1 end
+  local ok, err = pcall(motionEngine.apply, a, r)
+  if not ok then motion.lastError = tostring(err); fail(err) end
+  motion.lastError = nil
+  local enabled = (category == "attack" and a or r) == 2
+  gg.toast((category == "attack" and "攻撃速度2倍: " or "リロード速度2倍: ") .. (enabled and "ON" or "OFF"))
+end
+
+local function status(enabled)
+  if enabled == nil then return "⚪ 未確認" end
+  return enabled and "🟢 ON" or "🔴 OFF"
+end
+
+local function speedStatus(value, valid)
+  if not valid then return status(nil) end
+  if value == 1 then return status(false) end
+  if value == 2 then return status(true) end
+  return "⚪ 他の倍率"
+end
+
+local function restoreAll()
+  local errors = {}
+  local speedOK, speedError = pcall(function() checkTarget(); motionEngine.apply(1, 1) end)
+  if not speedOK then errors[#errors + 1] = "速度: " .. tostring(speedError) end
+  local invOK, invError = pcall(setInvincible, false)
+  if not invOK then errors[#errors + 1] = "無敵: " .. tostring(invError) end
+  if #errors > 0 then fail(table.concat(errors, "\n")) end
+end
+
+local running = true
+local function showMenu()
+  checkTarget()
+  local invOK, inv = pcall(invincibleState)
+  local speedOK, a, r = pcall(motionEngine.sync)
+  local invEnabled
+  if invOK then invEnabled = inv end
+  local choice = gg.choice({
+    "無敵  " .. status(invEnabled),
+    "攻撃速度2倍  " .. speedStatus(a, speedOK),
+    "リロード速度2倍  " .. speedStatus(r, speedOK),
+    "終了（すべてOFF）"
+  }, nil, "https://discord.gg/52x2DxyHHG")
+  if choice == 1 then toggleInvincible()
+  elseif choice == 2 then toggleMotion("attack")
+  elseif choice == 3 then toggleMotion("reload")
+  elseif choice == 4 then restoreAll(); running = false; gg.toast("すべてOFFにして終了しました") end
+end
+
+local function menu()
+  local ok, err = pcall(showMenu)
+  if not ok then gg.alert(tostring(err)) end
+end
+
+local ready, reason = pcall(function() checkTarget(); findBase() end)
+if not ready then gg.alert(tostring(reason)); return end
+
+gg.setVisible(false)
+menu()
+while running do
+  if gg.isVisible(true) then
+    gg.setVisible(false)
+    menu()
+  end
+  if running then gg.sleep(200) end
+end
